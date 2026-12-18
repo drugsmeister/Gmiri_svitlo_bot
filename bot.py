@@ -1,5 +1,10 @@
-"""Одноразовый запуск: проверить график, ответить на команды, написать об изменениях."""
-import os, json, time, hashlib, datetime as dt
+"""Одноразовый запуск: проверить график, ответить на команды, написать об изменениях.
+
+Плюс личные уведомления: пользователь пишет боту в личку, указывает, сколько часов
+света подряд ему нужно (например 3,5), и бот сообщает, когда в графике группы
+PERSONAL_GROUP появляется такой промежуток.
+"""
+import os, json, time, hashlib, base64, datetime as dt
 from zoneinfo import ZoneInfo
 import httpx
 
@@ -7,6 +12,7 @@ TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = int(os.environ["CHAT_ID"])
 THREAD_ID = int(os.getenv("THREAD_ID") or 0) or None   # ID темы в группе (необязательно)
 GROUP = os.getenv("GROUP", "GPV3.2")
+PERSONAL_GROUP = os.getenv("PERSONAL_GROUP", "GPV2.1")  # группа для личных уведомлений
 URL = os.getenv(
     "DATA_URL",
     "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/kyiv-region.json",
@@ -14,6 +20,8 @@ URL = os.getenv(
 TZ = ZoneInfo("Europe/Kyiv")
 API = f"https://api.telegram.org/bot{TOKEN}"
 STATE_FILE = "state.json"
+
+MIN_HOURS, MAX_HOURS = 0.5, 24
 
 HOUR = {
     "yes": ("on", "on"), "no": ("off", "off"),
@@ -23,6 +31,16 @@ HOUR = {
 }
 ICON = {"off": "🔴", "on": "🟢", "maybe": "🟡"}
 WEEKDAYS = ["понеділок", "вівторок", "середа", "четвер", "п’ятниця", "субота", "неділя"]
+
+# кнопки в личном чате
+BTN_SETUP = "🔔 Налаштувати сповіщення"
+BTN_GRAPH = "📅 Графік"
+BTN_OFF = "🔕 Вимкнути"
+KEYBOARD = {
+    "keyboard": [[{"text": BTN_SETUP}], [{"text": BTN_GRAPH}, {"text": BTN_OFF}]],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
 
 
 FLOOD_UNTIL = 0.0   # до какого момента Telegram просит бота помолчать (unix-время)
@@ -57,6 +75,13 @@ def send(text, thread=None):
     return tg("sendMessage", **params)["result"]["message_id"]
 
 
+def send_private(chat_id, text, keyboard=True):
+    params = {"chat_id": chat_id, "text": text}
+    if keyboard:
+        params["reply_markup"] = KEYBOARD
+    return tg("sendMessage", **params)["result"]["message_id"]
+
+
 def delete(message_id):
     """Удалить своё сообщение; любая ошибка (старше 48 ч, уже удалено) игнорируется."""
     if not message_id:
@@ -78,21 +103,47 @@ def save_state(st):
     json.dump(st, open(STATE_FILE, "w"), indent=1)
 
 
+# ---------- подписчики (хранятся в state.json в зашифрованном виде) ----------
+# Репозиторий публичный, поэтому Telegram-ID подписчиков не пишем открытым текстом.
+# Ключ шифрования выводится из BOT_TOKEN — отдельный секрет не нужен.
+
+def _fernet():
+    from cryptography.fernet import Fernet
+    key = base64.urlsafe_b64encode(hashlib.sha256(("subs:" + TOKEN).encode()).digest())
+    return Fernet(key)
+
+
+def load_subs(st):
+    blob = st.get("subs")
+    if not blob:
+        return {}
+    try:
+        return json.loads(_fernet().decrypt(blob.encode()))
+    except Exception as e:
+        print("subs decrypt failed:", e)
+        return {}
+
+
+def store_subs(st, subs):
+    st["subs"] = _fernet().encrypt(json.dumps(subs, separators=(",", ":")).encode()).decode()
+
+
 def fetch():
     r = httpx.get(URL, timeout=30)
     r.raise_for_status()
     return r.json()
 
 
-def day_slots(data, day):
+def day_slots(data, day, group=None, fact_only=False):
     """48 получасовых слотов суток: on / off / maybe. None, если данных нет."""
+    group = group or GROUP
     hours = None
     for ts, groups in data.get("fact", {}).get("data", {}).items():
-        if dt.datetime.fromtimestamp(int(ts), TZ).date() == day and GROUP in groups:
-            hours = groups[GROUP]
+        if dt.datetime.fromtimestamp(int(ts), TZ).date() == day and group in groups:
+            hours = groups[group]
             break
-    if hours is None:
-        hours = (data.get("preset", {}).get("data", {}).get(GROUP, {})
+    if hours is None and not fact_only:
+        hours = (data.get("preset", {}).get("data", {}).get(group, {})
                  .get(str(day.isoweekday())))
     if not hours:
         return None
@@ -112,6 +163,14 @@ def dur(n):
     return f"{s} год."
 
 
+def hours_str(x):
+    return (str(int(x)) if x == int(x) else f"{x:g}".replace(".", ","))
+
+
+def group_name(group):
+    return group.replace("GPV", "")
+
+
 def segments(slots):
     segs, start = [], 0
     for i in range(1, 49):
@@ -121,9 +180,13 @@ def segments(slots):
     return segs
 
 
-def day_text(data, day, title):
-    title = f"{title} ({day:%d.%m} {WEEKDAYS[day.weekday()]})"
-    slots = day_slots(data, day)
+def day_title(day, title):
+    return f"{title} ({day:%d.%m} {WEEKDAYS[day.weekday()]})"
+
+
+def day_text(data, day, title, group=None):
+    title = day_title(day, title)
+    slots = day_slots(data, day, group)
     if not slots:
         return f"{title}: даних немає"
     lines = []
@@ -137,11 +200,12 @@ def day_text(data, day, title):
     return f"{title}:\n" + "\n".join(lines)
 
 
-def full_text(data):
+def full_text(data, group=None):
+    group = group or GROUP
     today = dt.datetime.now(TZ).date()
-    return (f"⚡ Група {GROUP.replace('GPV', '')}, Київська обл.\n\n"
-            + day_text(data, today, "Сьогодні") + "\n\n"
-            + day_text(data, today + dt.timedelta(days=1), "Завтра"))
+    return (f"⚡ Група {group_name(group)}, Київська обл.\n\n"
+            + day_text(data, today, "Сьогодні", group) + "\n\n"
+            + day_text(data, today + dt.timedelta(days=1), "Завтра", group))
 
 
 def status_now(data, now):
@@ -203,13 +267,244 @@ def status_text(info):
     return "🟡 Можливе відключення"
 
 
+# ---------- личные уведомления ----------
+
+def parse_hours(text):
+    """'3,5' / '3.5' / '3' / '3,5 год' -> 3.5; None, если это не число в допустимых пределах."""
+    t = (text or "").strip().lower().replace(",", ".")
+    for suffix in ("годин", "години", "година", "год.", "год", "часов", "часа", "час", "ч.", "ч", "h"):
+        if t.endswith(suffix):
+            t = t[: -len(suffix)].strip()
+            break
+    try:
+        x = float(t)
+    except ValueError:
+        return None
+    if not (MIN_HOURS <= x <= MAX_HOURS) or x != x:
+        return None
+    return x
+
+
+def light_blocks(data, now, need_hours):
+    """Промежутки «🟢 світло» длиной от need_hours, которые ещё не закончились.
+
+    Берётся только фактический график (fact) на сегодня и завтра — по шаблону
+    (preset) не уведомляем. Промежуток через полночь считается одним целым.
+    Возвращает список (start_dt, end_dt, open_end), open_end=True — дальше графика ещё нет.
+    """
+    today = now.date()
+    days, slots = [], []
+    for k in range(2):
+        d = today + dt.timedelta(days=k)
+        s = day_slots(data, d, PERSONAL_GROUP, fact_only=True)
+        if not s:
+            break                     # дальше дня без данных не идём
+        days.append(d)
+        slots += s
+    if not slots:
+        return []
+    start_of_today = dt.datetime.combine(today, dt.time(), TZ)
+    now_i = now.hour * 2 + (now.minute >= 30)
+    need = need_hours * 2             # в получасовых слотах
+
+    res, i = [], 0
+    while i < len(slots):
+        if slots[i] != "on":
+            i += 1
+            continue
+        j = i
+        while j < len(slots) and slots[j] == "on":
+            j += 1
+        if j - i >= need - 1e-9 and j > now_i:
+            a = start_of_today + dt.timedelta(minutes=30 * i)
+            b = start_of_today + dt.timedelta(minutes=30 * j)
+            res.append((a, b, j == len(slots)))
+        i = j
+    return res
+
+
+def block_key(b):
+    return f"{b[0]:%Y-%m-%dT%H:%M}/{b[1]:%Y-%m-%dT%H:%M}"
+
+
+def block_line(b, now):
+    a, e, open_end = b
+    n = int((e - a).total_seconds() // 1800)
+    def label(t):
+        if t.date() == now.date():
+            return fmt(t.hour * 2 + t.minute // 30)
+        if t.date() == now.date() + dt.timedelta(days=1) and t.hour == 0 and t.minute == 0:
+            return "24:00"
+        return f"{t:%d.%m} {fmt(t.hour * 2 + t.minute // 30)}"
+    tail = " і далі (графіка на наступну добу ще немає)" if open_end else ""
+    return f"🟢 {label(a)}–{label(e)} ({dur(n)}){tail}"
+
+
+def blocks_text(blocks, now):
+    by_day = {}
+    for b in blocks:
+        by_day.setdefault(b[0].date(), []).append(b)
+    parts = []
+    for d in sorted(by_day):
+        title = "Сьогодні" if d == now.date() else "Завтра" if d == now.date() + dt.timedelta(days=1) else f"{d:%d.%m}"
+        parts.append(day_title(d, title) + ":\n" + "\n".join(block_line(b, now) for b in by_day[d]))
+    return "\n\n".join(parts)
+
+
+def check_sub(data, now, sub, force=False):
+    """Текст уведомления для подписчика или None. Обновляет sub['known']."""
+    blocks = light_blocks(data, now, sub["h"])
+    cur = {block_key(b) for b in blocks}
+    now_key = f"{now:%Y-%m-%dT%H:%M}"
+    # известные промежутки, которые ещё не закончились
+    known = {k for k in sub.get("known", []) if k.split("/")[1] > now_key}
+    added, removed = cur - known, known - cur
+    sub["known"] = sorted(cur)
+    g, h = group_name(PERSONAL_GROUP), hours_str(sub["h"])
+
+    if blocks and (added or force):
+        head = (f"💡 Група {g}: світло від {h} год. поспіль" if not removed or force
+                else f"🔔 Графік групи {g} змінився. Світло від {h} год. поспіль")
+        return head + "\n\n" + blocks_text(blocks, now)
+    if removed and not blocks:
+        return f"⚠️ Графік групи {g} змінився: проміжків зі світлом від {h} год. поспіль більше немає."
+    if removed:
+        return (f"🔔 Графік групи {g} змінився. Світло від {h} год. поспіль\n\n"
+                + blocks_text(blocks, now))
+    if force:
+        return (f"Зараз у графіку групи {g} немає світла від {h} год. поспіль. "
+                f"Щойно з’явиться — напишу.")
+    return None
+
+
+def handle_private(m, data, now, subs):
+    """Обработка сообщения в личке. Возвращает список (chat_id, text) для отправки."""
+    chat = str(m["chat"]["id"])
+    text = (m.get("text") or "").strip()
+    cmd = text.split()[0].split("@")[0].lower() if text else ""
+    g = group_name(PERSONAL_GROUP)
+    sub = subs.get(chat)
+
+    if cmd in ("/start", "/help"):
+        msg = (f"Привіт! Я стежу за графіком відключень групи {g} (Київська обл.).\n\n"
+               f"Натисніть «{BTN_SETUP}» і напишіть, скільки годин світла поспіль вам потрібно "
+               f"(від 1 до 10, можна 3,5 або 3.5). Коли в графіку з’явиться такий проміжок, "
+               f"я надішлю вам повідомлення.\n\n"
+               f"Відповідаю із затримкою до кількох хвилин.")
+        if sub and sub.get("h"):
+            msg += f"\n\nЗараз сповіщення увімкнені: від {hours_str(sub['h'])} год."
+        return [(chat, msg)]
+
+    if text == BTN_SETUP or cmd == "/notify":
+        subs.setdefault(chat, {})["wait"] = True
+        return [(chat, "Скільки годин світла поспіль чекати?\n"
+                       "Напишіть число від 1 до 10, наприклад: 3,5 або 3.5")]
+
+    if text == BTN_OFF or cmd in ("/stop", "/off"):
+        subs.pop(chat, None)
+        return [(chat, "🔕 Сповіщення вимкнено. Увімкнути знову — кнопка "
+                       f"«{BTN_SETUP}».")]
+
+    if text == BTN_GRAPH or cmd in ("/today", "/grafik"):
+        return [(chat, full_text(data, PERSONAL_GROUP))]
+
+    if cmd == "/status":
+        if sub and sub.get("h"):
+            return [(chat, f"Сповіщення увімкнені: світло від {hours_str(sub['h'])} год. поспіль, група {g}.")]
+        return [(chat, "Сповіщення вимкнені.")]
+
+    x = parse_hours(text)
+    if x is not None:
+        sub = subs.setdefault(chat, {})
+        sub.update({"h": x, "wait": False, "known": []})
+        out = [(chat, f"✅ Готово! Напишу, коли в графіку групи {g} буде світло "
+                      f"від {hours_str(x)} год. поспіль.")]
+        first = check_sub(data, now, sub, force=True)
+        if first:
+            out.append((chat, first))
+        return out
+
+    if sub and sub.get("wait"):
+        return [(chat, "Не зрозумів число 🙂 Напишіть від 1 до 10, наприклад: 3,5 або 3.5")]
+    return [(chat, f"Натисніть «{BTN_SETUP}», щоб отримувати сповіщення про світло.")]
+
+
+def send_private_batch(outbox, subs):
+    for chat, text in outbox:
+        try:
+            send_private(int(chat), text)
+        except FloodWait:
+            print("flood wait — личные сообщения отложены")
+            return False
+        except httpx.HTTPStatusError as e:
+            code = e.response.status_code
+            print("private send failed:", code)
+            if code in (400, 403):   # бот заблокирован / чат удалён — отписываем
+                subs.pop(chat, None)
+        except Exception as e:
+            print("private send failed:", e)
+        time.sleep(0.05)
+    return True
+
+
+def notify_personal(data, st, now):
+    subs = load_subs(st)
+    if not subs:
+        return
+    outbox = []
+    for chat, sub in subs.items():
+        if not sub.get("h"):
+            continue
+        before = list(sub.get("known", []))
+        try:
+            text = check_sub(data, now, sub)
+        except Exception as e:
+            print("check_sub failed:", e)
+            continue
+        if text:
+            outbox.append((chat, text, before))
+    # сохраняем «уже отправлено» ДО отправки — лучше пропустить, чем заспамить
+    store_subs(st, subs)
+    save_state(st)
+    for n, (chat, text, before) in enumerate(outbox):
+        try:
+            send_private(int(chat), text)
+        except FloodWait:
+            print("flood wait — личные уведомления отложены")
+            for c, _, b in outbox[n:]:            # не доставлено — повторим позже
+                if c in subs:
+                    subs[c]["known"] = b
+            break
+        except httpx.HTTPStatusError as e:
+            code = e.response.status_code
+            print("personal notify failed:", code)
+            if code in (400, 403):
+                subs.pop(chat, None)
+            elif code >= 500 and chat in subs:
+                subs[chat]["known"] = before
+        except Exception as e:
+            print("personal notify failed:", e)
+        time.sleep(0.05)
+    store_subs(st, subs)
+
+
 def handle_commands(data, st, now):
-    ups = tg("getUpdates", offset=st.get("offset", 0), timeout=0)["result"]
+    ups = tg("getUpdates", offset=st.get("offset", 0), timeout=0,
+             allowed_updates=["message"])["result"]
     todo = {}
+    subs = load_subs(st)
+    outbox = []
     for u in ups:
         st["offset"] = u["update_id"] + 1
         m = u.get("message") or {}
-        if m.get("chat", {}).get("id") != CHAT_ID:
+        chat = m.get("chat", {})
+        if chat.get("type") == "private":
+            try:
+                outbox += handle_private(m, data, now, subs)
+            except Exception as e:
+                print("private handling failed:", e)
+            continue
+        if chat.get("id") != CHAT_ID:
             continue
         words = (m.get("text") or "").split()
         cmd = words[0].split("@")[0].lower() if words else ""
@@ -217,7 +512,12 @@ def handle_commands(data, st, now):
             kind = "now" if cmd == "/now" else "today"
             todo[(kind, m.get("message_thread_id"))] = None  # одинаковые команды = один ответ
 
+    store_subs(st, subs)
     save_state(st)  # offset сохраняем ДО отправки, чтобы сбой не вызвал повторных ответов
+
+    if outbox:
+        send_private_batch(outbox, subs)
+        store_subs(st, subs)
 
     new_ids = []
     for kind, thread in todo:
@@ -292,6 +592,12 @@ def main():
             st["status"] = info["cur"]
     except Exception as e:
         print("status failed:", e)
+
+    # 3) личные уведомления по группе PERSONAL_GROUP
+    try:
+        notify_personal(data, st, now)
+    except Exception as e:
+        print("personal notify failed:", e)
 
     if FLOOD_UNTIL:
         st["blocked_until"] = FLOOD_UNTIL
