@@ -1,8 +1,9 @@
 """Одноразовый запуск: проверить график, ответить на команды, написать об изменениях.
 
 Плюс личные уведомления: пользователь пишет боту в личку, указывает, сколько часов
-света подряд ему нужно (например 3,5), и бот сообщает, когда в графике группы
-PERSONAL_GROUP появляется такой промежуток.
+света подряд ему нужно (например 3,5), и бот сообщает, когда в графике (или в прогнозе
+на завтра) группы PERSONAL_GROUP появляется такой промежуток, а также о любом
+изменении графика этой группы.
 """
 import os, json, time, hashlib, base64, datetime as dt
 from zoneinfo import ZoneInfo
@@ -75,10 +76,12 @@ def send(text, thread=None):
     return tg("sendMessage", **params)["result"]["message_id"]
 
 
-def send_private(chat_id, text, keyboard=True):
+def send_private(chat_id, text, keyboard=True, silent=False):
     params = {"chat_id": chat_id, "text": text}
     if keyboard:
         params["reply_markup"] = KEYBOARD
+    if silent:
+        params["disable_notification"] = True
     return tg("sendMessage", **params)["result"]["message_id"]
 
 
@@ -134,23 +137,28 @@ def fetch():
     return r.json()
 
 
-def day_slots(data, day, group=None, fact_only=False):
-    """48 получасовых слотов суток: on / off / maybe. None, если данных нет."""
+def day_slots(data, day, group=None, fact_only=False, with_src=False):
+    """48 получасовых слотов суток: on / off / maybe. None, если данных нет.
+
+    with_src=True: вернуть (slots, src), где src = "fact" (график ДТЕК)
+    или "preset" (прогноз по типовому шаблону).
+    """
     group = group or GROUP
-    hours = None
+    hours, src = None, None
     for ts, groups in data.get("fact", {}).get("data", {}).items():
         if dt.datetime.fromtimestamp(int(ts), TZ).date() == day and group in groups:
-            hours = groups[group]
+            hours, src = groups[group], "fact"
             break
     if hours is None and not fact_only:
         hours = (data.get("preset", {}).get("data", {}).get(group, {})
                  .get(str(day.isoweekday())))
+        src = "preset"
     if not hours:
-        return None
+        return (None, None) if with_src else None
     slots = []
     for h in range(1, 25):
         slots += HOUR.get(hours.get(str(h), "yes"), ("on", "on"))
-    return slots
+    return (slots, src) if with_src else slots
 
 
 def fmt(i):
@@ -184,9 +192,11 @@ def day_title(day, title):
     return f"{title} ({day:%d.%m} {WEEKDAYS[day.weekday()]})"
 
 
-def day_text(data, day, title, group=None):
+def day_text(data, day, title, group=None, mark=False):
     title = day_title(day, title)
-    slots = day_slots(data, day, group)
+    slots, src = day_slots(data, day, group, with_src=True)
+    if mark and src == "preset":
+        title += " — прогноз"
     if not slots:
         return f"{title}: даних немає"
     lines = []
@@ -200,12 +210,12 @@ def day_text(data, day, title, group=None):
     return f"{title}:\n" + "\n".join(lines)
 
 
-def full_text(data, group=None):
+def full_text(data, group=None, mark=False):
     group = group or GROUP
     today = dt.datetime.now(TZ).date()
     return (f"⚡ Група {group_name(group)}, Київська обл.\n\n"
-            + day_text(data, today, "Сьогодні", group) + "\n\n"
-            + day_text(data, today + dt.timedelta(days=1), "Завтра", group))
+            + day_text(data, today, "Сьогодні", group, mark) + "\n\n"
+            + day_text(data, today + dt.timedelta(days=1), "Завтра", group, mark))
 
 
 def status_now(data, now):
@@ -288,19 +298,20 @@ def parse_hours(text):
 def light_blocks(data, now, need_hours):
     """Промежутки «🟢 світло» длиной от need_hours, которые ещё не закончились.
 
-    Берётся только фактический график (fact) на сегодня и завтра — по шаблону
-    (preset) не уведомляем. Промежуток через полночь считается одним целым.
-    Возвращает список (start_dt, end_dt, open_end), open_end=True — дальше графика ещё нет.
+    Сегодня и завтра: фактический график ДТЕК, а если его ещё нет — прогноз
+    (типовой шаблон). «🟡 можливо» светом не считается. Промежуток через полночь
+    считается одним целым. Возвращает список (start_dt, end_dt, open_end, forecast):
+    open_end=True — дальше графика нет, forecast=True — промежуток (частично) по прогнозу.
     """
     today = now.date()
-    days, slots = [], []
+    slots, fc = [], []
     for k in range(2):
         d = today + dt.timedelta(days=k)
-        s = day_slots(data, d, PERSONAL_GROUP, fact_only=True)
+        s, src = day_slots(data, d, PERSONAL_GROUP, with_src=True)
         if not s:
             break                     # дальше дня без данных не идём
-        days.append(d)
         slots += s
+        fc += [src == "preset"] * 48
     if not slots:
         return []
     start_of_today = dt.datetime.combine(today, dt.time(), TZ)
@@ -318,7 +329,7 @@ def light_blocks(data, now, need_hours):
         if j - i >= need - 1e-9 and j > now_i:
             a = start_of_today + dt.timedelta(minutes=30 * i)
             b = start_of_today + dt.timedelta(minutes=30 * j)
-            res.append((a, b, j == len(slots)))
+            res.append((a, b, j == len(slots), any(fc[i:j])))
         i = j
     return res
 
@@ -328,15 +339,17 @@ def block_key(b):
 
 
 def block_line(b, now):
-    a, e, open_end = b
+    a, e, open_end, forecast = b
     n = int((e - a).total_seconds() // 1800)
-    def label(t):
-        if t.date() == now.date():
+    def label(t):                     # время внутри дня, к которому относится промежуток
+        if t.date() == a.date():
             return fmt(t.hour * 2 + t.minute // 30)
-        if t.date() == now.date() + dt.timedelta(days=1) and t.hour == 0 and t.minute == 0:
+        if t.date() == a.date() + dt.timedelta(days=1) and t.hour == 0 and t.minute == 0:
             return "24:00"
-        return f"{t:%d.%m} {fmt(t.hour * 2 + t.minute // 30)}"
+        return f"{fmt(t.hour * 2 + t.minute // 30)} ({t:%d.%m})"
     tail = " і далі (графіка на наступну добу ще немає)" if open_end else ""
+    if forecast:
+        tail += " — прогноз"
     return f"🟢 {label(a)}–{label(e)} ({dur(n)}){tail}"
 
 
@@ -388,8 +401,9 @@ def handle_private(m, data, now, subs):
     if cmd in ("/start", "/help"):
         msg = (f"Привіт! Я стежу за графіком відключень групи {g} (Київська обл.).\n\n"
                f"Натисніть «{BTN_SETUP}» і напишіть, скільки годин світла поспіль вам потрібно "
-               f"(від 1 до 10, можна 3,5 або 3.5). Коли в графіку з’явиться такий проміжок, "
-               f"я надішлю вам повідомлення.\n\n"
+               f"(від 1 до 10, можна 3,5 або 3.5). Коли в графіку чи в прогнозі на завтра "
+               f"з’явиться такий проміжок, я надішлю вам повідомлення. Також повідомлю, "
+               f"якщо графік групи {g} зміниться.\n\n"
                f"Відповідаю із затримкою до кількох хвилин.")
         if sub and sub.get("h"):
             msg += f"\n\nЗараз сповіщення увімкнені: від {hours_str(sub['h'])} год."
@@ -406,7 +420,7 @@ def handle_private(m, data, now, subs):
                        f"«{BTN_SETUP}».")]
 
     if text == BTN_GRAPH or cmd in ("/today", "/grafik"):
-        return [(chat, full_text(data, PERSONAL_GROUP))]
+        return [(chat, full_text(data, PERSONAL_GROUP, mark=True))]
 
     if cmd == "/status":
         if sub and sub.get("h"):
@@ -447,10 +461,31 @@ def send_private_batch(outbox, subs):
     return True
 
 
+def sched_sig(data, now):
+    """Отпечаток графика PERSONAL_GROUP на сегодня и завтра: {дата: 48 символов}."""
+    code = {"on": "1", "off": "0", "maybe": "?"}
+    sig = {}
+    for k in range(2):
+        d = now.date() + dt.timedelta(days=k)
+        s = day_slots(data, d, PERSONAL_GROUP)
+        if s:
+            sig[d.isoformat()] = "".join(code[x] for x in s)
+    return sig
+
+
 def notify_personal(data, st, now):
+    # 1) изменился ли график группы (сравниваем только даты, известные и раньше, —
+    #    поэтому смена суток в полночь изменением не считается)
+    new_sig = sched_sig(data, now)
+    old_sig = st.get("p_sched")
+    changed = bool(old_sig) and any(d in old_sig and old_sig[d] != v
+                                    for d, v in new_sig.items())
+    st["p_sched"] = new_sig
+
     subs = load_subs(st)
     if not subs:
         return
+    sched_text = full_text(data, PERSONAL_GROUP, mark=True) if changed else None
     outbox = []
     for chat, sub in subs.items():
         if not sub.get("h"):
@@ -461,14 +496,18 @@ def notify_personal(data, st, now):
         except Exception as e:
             print("check_sub failed:", e)
             continue
+        if changed:
+            text = ((text + "\n\n" + sched_text) if text else
+                    f"🔔 Графік групи {group_name(PERSONAL_GROUP)} змінився\n\n" + sched_text)
         if text:
             outbox.append((chat, text, before))
     # сохраняем «уже отправлено» ДО отправки — лучше пропустить, чем заспамить
     store_subs(st, subs)
     save_state(st)
+    silent = now.hour >= 23 or now.hour < 7      # ночью — без звука
     for n, (chat, text, before) in enumerate(outbox):
         try:
-            send_private(int(chat), text)
+            send_private(int(chat), text, silent=silent)
         except FloodWait:
             print("flood wait — личные уведомления отложены")
             for c, _, b in outbox[n:]:            # не доставлено — повторим позже
