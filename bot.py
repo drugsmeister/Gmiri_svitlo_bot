@@ -24,6 +24,15 @@ STATE_FILE = "state.json"
 
 MIN_HOURS, MAX_HOURS = 0.5, 24
 
+# Письмо-«будильник» владельцу (для автоматизации «Команды» на iPhone).
+# Все значения — секреты репозитория; если их нет, письма просто не отправляются.
+SMTP_USER = os.getenv("SMTP_USER", "")          # Gmail-ящик, с которого шлём
+SMTP_PASS = os.getenv("SMTP_PASS", "")          # пароль приложения Gmail
+ALERT_EMAIL = os.getenv("ALERT_EMAIL", "")      # куда шлём (iCloud-почта на iPhone)
+ALERT_CHAT_ID = os.getenv("ALERT_CHAT_ID", "")  # Telegram-ID владельца (команда /id)
+ALERT_SUBJECT = "SVITLO ALARM"                  # по этой фразе срабатывает автоматизация
+ALERT_LATE_MIN = 60   # «свет только что включился» = не позже чем через 60 мин после начала
+
 HOUR = {
     "yes": ("on", "on"), "no": ("off", "off"),
     "first": ("off", "on"), "second": ("on", "off"),
@@ -334,6 +343,56 @@ def light_blocks(data, now, need_hours):
     return res
 
 
+def current_on_block(data, now):
+    """Промежуток «🟢 світло», который идёт прямо сейчас: (start_dt, end_dt) или None.
+    Учитывает вчерашний день, чтобы свет «с вечера» не считался начавшимся в 00:00."""
+    y, t, n = (day_slots(data, now.date() + dt.timedelta(days=k), PERSONAL_GROUP)
+               for k in (-1, 0, 1))
+    if not t:
+        return None
+    slots = (y or []) + t + (n or [])
+    base = dt.datetime.combine(now.date() - dt.timedelta(days=1 if y else 0), dt.time(), TZ)
+    i = int((now - base).total_seconds() // 1800)
+    if i >= len(slots) or slots[i] != "on":
+        return None
+    a = i
+    while a > 0 and slots[a - 1] == "on":
+        a -= 1
+    b = i + 1
+    while b < len(slots) and slots[b] == "on":
+        b += 1
+    return base + dt.timedelta(minutes=30 * a), base + dt.timedelta(minutes=30 * b)
+
+
+def light_on_alert(data, now, sub):
+    """Свет по графику только что включился и продлится от sub['h'] часов?
+    Возвращает (start, end) один раз на каждый такой промежуток, иначе None."""
+    blk = current_on_block(data, now)
+    if not blk:
+        return None
+    a, e = blk
+    if (e - a).total_seconds() < sub["h"] * 3600 - 1:
+        return None
+    if (now - a).total_seconds() > ALERT_LATE_MIN * 60:
+        return None
+    key = f"{a:%Y-%m-%dT%H:%M}"
+    if key in sub.get("alerted", []):
+        return None
+    sub["alerted"] = (sub.get("alerted", []) + [key])[-5:]
+    return a, e
+
+
+def send_email(subject, body):
+    import smtplib
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = SMTP_USER, ALERT_EMAIL, subject
+    msg.set_content(body)
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
+        smtp.login(SMTP_USER, SMTP_PASS)
+        smtp.send_message(msg)
+
+
 def block_key(b):
     return f"{b[0]:%Y-%m-%dT%H:%M}/{b[1]:%Y-%m-%dT%H:%M}"
 
@@ -422,6 +481,9 @@ def handle_private(m, data, now, subs):
     if text == BTN_GRAPH or cmd in ("/today", "/grafik"):
         return [(chat, full_text(data, PERSONAL_GROUP, mark=True))]
 
+    if cmd == "/id":
+        return [(chat, f"Ваш Telegram ID: {chat}")]
+
     if cmd == "/status":
         if sub and sub.get("h"):
             return [(chat, f"Сповіщення увімкнені: світло від {hours_str(sub['h'])} год. поспіль, група {g}.")]
@@ -486,7 +548,7 @@ def notify_personal(data, st, now):
     if not subs:
         return
     sched_text = full_text(data, PERSONAL_GROUP, mark=True) if changed else None
-    outbox = []
+    outbox, emails = [], []
     for chat, sub in subs.items():
         if not sub.get("h"):
             continue
@@ -501,6 +563,23 @@ def notify_personal(data, st, now):
                     f"🔔 Графік групи {group_name(PERSONAL_GROUP)} змінився\n\n" + sched_text)
         if text:
             outbox.append((chat, text, before))
+        try:
+            on = light_on_alert(data, now, sub)
+        except Exception as e:
+            print("light_on_alert failed:", e)
+            on = None
+        if on:
+            a, e = on
+            n = int((e - a).total_seconds() // 1800)
+            if e.date() > a.date() and e.time() == dt.time():
+                end = "24:00"
+            else:
+                end = f"{e:%H:%M}" + (" (завтра)" if e.date() > a.date() else "")
+            alert = (f"💡 Світло увімкнулося! Група {group_name(PERSONAL_GROUP)}\n"
+                     f"🟢 {a:%H:%M}–{end} ({dur(n)}) — за графіком")
+            outbox.append((chat, alert, None))
+            if chat == ALERT_CHAT_ID and SMTP_USER and SMTP_PASS and ALERT_EMAIL:
+                emails.append((f"{ALERT_SUBJECT}: світло {a:%H:%M}–{end}, {dur(n)}", alert))
     # сохраняем «уже отправлено» ДО отправки — лучше пропустить, чем заспамить
     store_subs(st, subs)
     save_state(st)
@@ -510,7 +589,7 @@ def notify_personal(data, st, now):
         except FloodWait:
             print("flood wait — личные уведомления отложены")
             for c, _, b in outbox[n:]:            # не доставлено — повторим позже
-                if c in subs:
+                if c in subs and b is not None:
                     subs[c]["known"] = b
             break
         except httpx.HTTPStatusError as e:
@@ -518,12 +597,17 @@ def notify_personal(data, st, now):
             print("personal notify failed:", code)
             if code in (400, 403):
                 subs.pop(chat, None)
-            elif code >= 500 and chat in subs:
+            elif code >= 500 and chat in subs and before is not None:
                 subs[chat]["known"] = before
         except Exception as e:
             print("personal notify failed:", e)
         time.sleep(0.05)
     store_subs(st, subs)
+    for subject, body in emails:
+        try:
+            send_email(subject, body)
+        except Exception as e:
+            print("email failed:", type(e).__name__)   # без подробностей — там может быть логин
 
 
 def handle_commands(data, st, now):
