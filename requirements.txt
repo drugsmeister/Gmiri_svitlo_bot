@@ -1,2 +1,3 @@
 httpx>=0.27
 tzdata
+cryptography>=42
