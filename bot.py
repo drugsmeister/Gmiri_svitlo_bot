@@ -504,10 +504,9 @@ def notify_personal(data, st, now):
     # сохраняем «уже отправлено» ДО отправки — лучше пропустить, чем заспамить
     store_subs(st, subs)
     save_state(st)
-    silent = now.hour >= 23 or now.hour < 7      # ночью — без звука
     for n, (chat, text, before) in enumerate(outbox):
         try:
-            send_private(int(chat), text, silent=silent)
+            send_private(int(chat), text)
         except FloodWait:
             print("flood wait — личные уведомления отложены")
             for c, _, b in outbox[n:]:            # не доставлено — повторим позже
